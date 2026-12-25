@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Link, Redirect, Route, Switch, useLocation, useSearch } from 'wouter';
+import { Link, Redirect, Route, Router, Switch, useLocation, useSearch } from 'wouter';
 import type { Group, Me } from '../../shared/api.ts';
 import { api, ApiError, queries, refreshGroup, useGroup, useMe } from './api.ts';
+import { backend } from './backend.ts';
 import { celebrate } from './celebrate.ts';
 import { Home } from './Home.tsx';
 import { Nominate } from './Nominate.tsx';
@@ -10,7 +11,7 @@ import { Settings } from './Settings.tsx';
 import { JoinPage, SignIn, StartGroup, Welcome } from './SignIn.tsx';
 import { ThemeToggle } from './theme.tsx';
 import { toast } from './toast.tsx';
-import { Avatar, firstName, Icon, Loading, shortDate, type IconName } from './ui.tsx';
+import { Avatar, Brand, firstName, Icon, Loading, shortDate, type IconName } from './ui.tsx';
 import { UploadProvider } from './upload.tsx';
 import { Vote } from './Vote.tsx';
 
@@ -34,17 +35,16 @@ export function useParams(): [URLSearchParams, (changes: Record<string, string |
   ];
 }
 
-export function App() {
+export const App = () => <Router base={import.meta.env.BASE_URL.slice(0, -1)}><Start /></Router>;
+
+function Start() {
   const me = useMe();
-  if (me.error instanceof ApiError && me.error.status === 401) return <SignIn />;
+  const invite = new URLSearchParams(useSearch()).get('join');
+  if (me.error instanceof ApiError && me.error.status === 401) return <SignIn invited={!!invite} />;
   if (!me.data) return <Loading error={me.error} retry={() => me.refetch()} />;
   if (!me.data.welcomed) return <Welcome me={me.data} />;
-  return (
-    <Switch>
-      <Route path="/join/:code">{({ code }) => <JoinPage code={code} me={me.data} />}</Route>
-      <Route>{me.data.groups.length ? <InGroup me={me.data} /> : <StartGroup />}</Route>
-    </Switch>
-  );
+  if (invite) return <JoinPage code={invite} me={me.data} />;
+  return me.data.groups.length ? <InGroup me={me.data} /> : <StartGroup />;
 }
 
 function InGroup({ me }: { me: Me }) {
@@ -57,6 +57,8 @@ function InGroup({ me }: { me: Me }) {
     try { localStorage.setItem('group', next); } catch { /* private browsing */ }
     setChosen(next);
   };
+  const removed = group.error instanceof ApiError && group.error.status === 404;
+  useEffect(() => { if (removed) void queries.invalidateQueries({ queryKey: ['me'] }); }, [removed]);
   if (!group.data) return <Loading error={group.error} retry={() => group.refetch()} />;
   return (
     <Context value={{ me, group: group.data, switchGroup }}>
@@ -83,26 +85,12 @@ function LiveUpdates() {
   const latest = useRef(group);
   latest.current = group;
 
-  useEffect(() => {
-    const source = new EventSource(`/api/groups/${group.id}/events`);
-    let connected = false;
-    source.onopen = () => {
-      if (connected) refreshGroup(group.id); // catch up on anything missed while offline
-      connected = true;
-    };
-    source.onmessage = (message) => {
-      const event = JSON.parse(message.data) as { kind: string; userId?: string; date?: string };
-      refreshGroup(group.id);
-      if (event.userId === me.id || !event.date) return;
-      const name = firstName(latest.current.members.find((m) => m.id === event.userId)?.name ?? 'Someone');
-      if (event.kind === 'done') toast(`${name} finished ${shortDate(event.date)}`, 'success');
-    };
-    source.onerror = () => {
-      // Refused for good: signed out, or no longer in this group.
-      if (source.readyState === EventSource.CLOSED) void queries.invalidateQueries({ queryKey: ['me'] });
-    };
-    return () => source.close();
-  }, [group.id, me.id]);
+  useEffect(() => backend.listen(group.id, (event) => {
+    void refreshGroup(group.id);
+    if (event.kind !== 'done' || event.userId === me.id || !event.date) return;
+    const name = firstName(latest.current.members.find((m) => m.id === event.userId)?.name ?? 'Someone');
+    toast(`${name} finished ${shortDate(event.date)}`, 'success');
+  }, () => void refreshGroup(group.id)), [group.id, me.id]);
 
   // Someone verified one of your days, perhaps while you were away.
   const waiting = group.uncelebrated.join();
@@ -130,7 +118,7 @@ function Shell({ children }: { children: ReactNode }) {
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
         <div className="topbar-inner">
-          <Link href="/" className="brand"><img src="/icon.svg" alt="" width="28" height="28" /><span>Daily Proof</span></Link>
+          <Link href="/" className="brand"><Brand /></Link>
           {me.groups.length > 1 ? (
             <label className="select group-select">
               <span className="sr-only">Group</span>

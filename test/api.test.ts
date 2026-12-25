@@ -1,65 +1,27 @@
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
-import path from 'node:path';
-import { after, describe, test } from 'node:test';
-import { Media } from '../server/media.ts';
-import { pushUps, signToken, startGroup, startServer, video, type TokenOptions } from './helpers.ts';
+import { describe, test } from 'node:test';
+import { MAX_VIDEO_MB } from '../shared/api.ts';
+import { pushUps, startGroup, startServer, video } from './helpers.ts';
 
-const servers: Awaited<ReturnType<typeof startServer>>[] = [];
-const start = async (...args: Parameters<typeof startServer>) => {
-  const s = await startServer(...args);
-  servers.push(s);
-  return s;
-};
-after(async () => { for (const s of servers) await s.stop(); });
+const start = startServer;
 
 describe('identity', () => {
-  test('only a genuine, fresh Google token for this app signs you in', async () => {
+  test('nothing works without a valid sign-in', async () => {
     const s = await start();
-    const attempt = async (over: Partial<TokenOptions>) => {
-      const c = s.client();
-      const { nonce } = await c.ok('POST', '/auth/nonce');
-      return (await c.send('POST', '/auth/google', { credential: await signToken({ nonce, ...over }) })).status;
-    };
-    assert.equal(await attempt({}), 200);
-    assert.equal(await attempt({ forged: true }), 401);
-    assert.equal(await attempt({ audience: 'another-app' }), 401);
-    assert.equal(await attempt({ issuer: 'https://evil.example' }), 401);
-    assert.equal(await attempt({ verified: false }), 401);
-    assert.equal(await attempt({ expires: '-5m' }), 401);
-    assert.equal(await attempt({ nonce: 'someone-elses' }), 401);
-    const noNonce = await s.client().send('POST', '/auth/google', { credential: await signToken({ nonce: '' }) });
-    assert.equal(noNonce.status, 400);
+    for (const token of ['', 'forged']) assert.equal((await s.client(token).send('GET', '/me')).status, 401);
+    const { status, headers } = await s.api.handle(new Request('http://test/api/me', { method: 'OPTIONS' }));
+    assert.deepEqual([status, headers.get('access-control-allow-origin')], [204, '*']); // the site is on another address
   });
 
-  test('the same Google account keeps its profile, and signing out ends the session', async () => {
+  test('someone keeps their profile between sign-ins, even when two requests arrive first', async () => {
     const s = await start();
-    const a = await s.signIn('Ada');
+    const a = s.client('Ada');
+    const [first, second] = await Promise.all([a.ok('GET', '/me'), a.ok('GET', '/me')]);
+    assert.deepEqual([first.id, first.name, first.welcomed], [second.id, 'Ada', false]);
     await a.ok('PATCH', '/me', { name: '  Ada   L. ' });
-    const again = await s.signIn('Ada');
-    assert.equal(again.id, a.id);
-    assert.equal((await again.ok('GET', '/me')).name, 'Ada L.');
-    const cookie = new Map(again.cookies);
-    await again.ok('POST', '/auth/logout');
-    again.cookies = cookie;
-    assert.equal((await again.send('GET', '/me')).status, 401);
-    assert.equal((await a.send('GET', '/me')).status, 200);
-  });
-
-  test('a session renews while it is being used', async () => {
-    const s = await start('2026-03-02T12:00:00Z');
-    const a = await s.signIn('Ada');
-    for (const day of ['2026-03-25', '2026-04-20', '2026-05-15']) {
-      s.setTime(`${day}T12:00:00Z`);
-      assert.equal((await a.send('GET', '/me')).status, 200, day);
-    }
-  });
-
-  test('requests from other sites are refused, and demo sign-in is off', async () => {
-    const s = await start();
-    const a = await s.signIn('Ada');
-    assert.equal((await a.send('PATCH', '/me', { name: 'Hacked' }, { 'x-daily-proof': '' })).status, 403);
-    assert.equal((await s.client().send('POST', '/auth/dev', { userId: a.id })).status, 401);
+    const again = await a.ok('GET', '/me');
+    assert.deepEqual([again.name, again.welcomed], ['Ada L.', true]);
+    assert.equal((await a.send('PATCH', '/me', { name: ' ' })).status, 400);
   });
 });
 
@@ -67,10 +29,10 @@ describe('groups', () => {
   test('people outside a group see nothing in it', async () => {
     const s = await start();
     const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
     const { completions: [c] } = await admin.ok('GET', `${g}/months/2026-03`);
     const eve = await s.signIn('Eve');
-    for (const url of ['', '/months/2026-03', '/votes/2026-03', `/reports/${admin.id}?range=all`, `/completions/${c.id}/video`, '/events']) assert.equal((await eve.send('GET', g + url)).status, 404, url);
+    for (const url of ['', '/months/2026-03', '/votes/2026-03', `/reports/${admin.id}?range=all`, `/completions/${c.id}/video`]) assert.equal((await eve.send('GET', g + url)).status, 404, url);
     assert.equal((await eve.send('POST', '/groups/join', { code: 'WRONGCODE1' })).status, 404);
     assert.equal((await bo!.send('GET', `${g}/completions/${c.id}/video`)).status, 200);
   });
@@ -95,18 +57,13 @@ describe('groups', () => {
 });
 
 describe('live updates', () => {
-  test('members hear about changes, and removing someone who is connected is safe', async () => {
+  test('a change tells its own group, once it has been saved', async () => {
     const s = await start();
     const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
-    const stream = bo!.send('GET', `${g}/events`); // resolves when the server ends the stream
-    await new Promise((r) => setTimeout(r, 100));
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
-    await admin.ok('DELETE', `${g}/members/${bo!.id}`);
-    const text = (await stream).body.toString();
-    assert.match(text, /"kind":"done"/);
-    assert.ok(text.includes(admin.id));
-    assert.equal((await admin.send('GET', g)).status, 200); // still running
-    assert.equal((await bo!.send('GET', `${g}/events`)).status, 404);
+    s.events.length = 0;
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
+    assert.equal((await bo!.send('PATCH', g, {})).status, 403); // refused, so nobody hears about it
+    assert.deepEqual(s.events, [[g.split('/')[2], { kind: 'done', userId: admin.id, date: '2026-03-02' }]]);
   });
 });
 
@@ -136,9 +93,8 @@ describe('voting', () => {
     s.clock.now += 1000;
     await bo!.ok('POST', `${g}/votes/2026-04/nominations`, pushUps(22));
     s.setTime('2026-05-02T00:00:00Z'); // nobody opened the app all April
-    assert.equal((await bo!.send('GET', '/me')).status, 401); // and the old session has expired
-    const back = await s.signIn('Bo');
-    assert.equal((await back.ok('GET', `${g}/months/2026-04`)).challenge.days[0].goal.target, 11);
+    await Promise.all([admin.ok('GET', g), bo!.ok('GET', g), admin.ok('GET', `${g}/months/2026-04`)]); // then everyone at once
+    assert.equal((await bo!.ok('GET', `${g}/months/2026-04`)).challenge.days[0].goal.target, 11);
   });
 
   test('a challenge started mid-month begins today, and can be reopened until someone logs proof', async () => {
@@ -172,38 +128,79 @@ describe('voting', () => {
 });
 
 describe('proof', () => {
-  test('a video completes the day straight away and can be streamed in ranges', async () => {
+  test('a video completes the day straight away and the group can watch it', async () => {
     const s = await start();
-    const { g, admin } = await startGroup(s, '2026-03');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
-    const { completions: [c] } = await admin.ok('GET', `${g}/months/2026-03`);
-    assert.deepEqual([c.done, c.hasVideo, c.verifiedBy], [true, true, null]);
-    const part = await admin.send('GET', `${g}/completions/${c.id}/video`, undefined, { range: 'bytes=0-99' });
-    assert.deepEqual([part.status, part.body.length, part.headers.get('content-type')], [206, 100, 'video/mp4']);
+    const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
+    const { completions: [c] } = await bo!.ok('GET', `${g}/months/2026-03`);
+    assert.deepEqual([c.done, c.hasVideo, c.canWatch, c.verifiedBy], [true, true, true, null]);
+    const { url } = await bo!.ok('GET', `${g}/completions/${c.id}/video`);
+    assert.deepEqual(s.stored.get(url.replace('/files/', '')), video);
   });
 
-  test('files that are not videos, or are too large, are refused and not kept', async () => {
-    const s = await start(undefined, { maxUploadBytes: video.length });
+  test('files that are not videos, are too large, or never arrive do not count', async () => {
+    const s = await start();
     const { g, admin } = await startGroup(s, '2026-03');
-    const url = `${g}/days/2026-03-02/video`;
-    assert.equal((await admin.send('PUT', url, Buffer.from('<script>alert(1)</script>'.repeat(9)))).status, 415);
-    assert.equal((await admin.send('PUT', url, Buffer.from('tiny'))).status, 415);
-    assert.equal((await admin.send('PUT', url, Buffer.concat([video, Buffer.from('x')]))).status, 413);
-    for (const dir of ['videos', 'tmp']) assert.deepEqual(readdirSync(path.join(s.dataDir, dir)), []);
+    const day = `${g}/days/2026-03-02`;
+    assert.equal(await admin.upload(day, Buffer.from('<script>alert(1)</script>'.repeat(9))), 415);
+    assert.equal(await admin.upload(day, Buffer.from('tiny')), 415);
+    assert.equal((await admin.send('POST', `${day}/upload`, { size: MAX_VIDEO_MB * 1048576 + 1 })).status, 413);
+    const { path } = await admin.ok('POST', `${day}/upload`, { size: 100 });
+    assert.equal((await admin.send('PUT', `${day}/video`, { path })).status, 404);
     assert.equal((await admin.ok('GET', `${g}/months/2026-03`)).completions.length, 0);
+    s.setTime('2026-03-03T12:00:01Z');
+    await s.api.cleanUp();
+    assert.equal(s.stored.size, 0);
+  });
+
+  test("a video can only be used once, by the person who uploaded it, for that day", async () => {
+    const s = await start('2026-03-02T12:00:00Z');
+    const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
+    s.setTime('2026-03-03T10:00:00Z');
+    const { path } = await admin.ok('POST', `${g}/days/2026-03-03/upload`, { size: video.length });
+    s.stored.set(path, video);
+    assert.equal((await bo!.send('PUT', `${g}/days/2026-03-03/video`, { path })).status, 404);
+    assert.equal((await admin.send('PUT', `${g}/days/2026-03-02/video`, { path })).status, 404);
+    await admin.ok('PUT', `${g}/days/2026-03-03/video`, { path });
+    assert.equal((await admin.send('PUT', `${g}/days/2026-03-03/video`, { path })).status, 404);
+  });
+
+  test('videos are deleted after 14 days, but the day stays done', async () => {
+    const s = await start('2026-03-02T12:00:00Z');
+    const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
+    const look = async () => (await bo!.ok('GET', `${g}/months/2026-03`)).completions[0];
+    s.setTime('2026-03-16T11:59:00Z');
+    await s.api.cleanUp();
+    assert.deepEqual([(await look()).canWatch, s.stored.size], [true, 1]);
+    s.setTime('2026-03-16T12:01:00Z');
+    const c = await look();
+    assert.deepEqual([c.done, c.hasVideo, c.canWatch, s.stored.size], [true, true, false, 1]); // out of reach even before it is deleted
+    assert.equal((await bo!.send('GET', `${g}/completions/${c.id}/video`)).status, 404);
+    const daily = await s.api.handle(new Request('http://test/api/cleanup', { method: 'POST' })); // what the scheduler sends
+    assert.deepEqual([await daily.json(), s.stored.size], [{ removed: 1 }, 0]);
+    assert.deepEqual([(await look()).done, (await look()).hasVideo], [true, true]);
+    assert.equal((await bo!.ok('GET', `${g}/reports/${admin.id}?range=all`)).byVideo, 1);
+  });
+
+  test('uploads stop before the free storage runs out', async () => {
+    const s = await start();
+    const { g, admin } = await startGroup(s, '2026-03');
+    await s.db.query("INSERT INTO videos VALUES ('others', $1, $2)", [940 * 1048576, s.clock.now + 1e9]);
+    const ask = async (mb: number) => (await admin.send('POST', `${g}/days/2026-03-02/upload`, { size: mb * 1048576 })).status;
+    assert.deepEqual([await ask(5), await ask(20)], [200, 507]);
   });
 
   test('replacing or removing a video deletes the old file', async () => {
     const s = await start();
     const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
-    const files = () => readdirSync(path.join(s.dataDir, 'videos')).length;
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
-    assert.equal(files(), 1);
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
+    assert.equal(s.stored.size, 1);
     const { completions: [c] } = await admin.ok('GET', `${g}/months/2026-03`);
     assert.equal((await bo!.send('DELETE', `${g}/completions/${c.id}`)).status, 403);
     await admin.ok('DELETE', `${g}/completions/${c.id}`);
-    assert.equal(files(), 0);
+    assert.equal(s.stored.size, 0);
   });
 
   test('someone else can verify a request, but you can never verify yourself', async () => {
@@ -242,15 +239,15 @@ describe('proof', () => {
     s.setTime('2026-03-06T12:00:00Z');
     const log = async (c: typeof admin, date: string) => (await c.send('POST', `${g}/days/${date}/request`)).status;
     assert.equal(await log(admin, '2026-03-07'), 409);
-    assert.equal(await log(admin, '2026-03-06'), 201);
-    assert.equal(await log(admin, '2026-03-04'), 201);
+    assert.equal(await log(admin, '2026-03-06'), 200);
+    assert.equal(await log(admin, '2026-03-04'), 200);
     assert.equal(await log(admin, '2026-03-03'), 409);
     assert.equal(await log(admin, '2026-03-01'), 404); // the challenge began on the 2nd
     assert.equal(await log(admin, '2026-02-31'), 400);
     const late = await s.signIn('Late');
     await late.ok('POST', '/groups/join', { code: inviteCode });
     assert.equal(await log(late, '2026-03-05'), 409);
-    assert.equal(await log(late, '2026-03-06'), 201);
+    assert.equal(await log(late, '2026-03-06'), 200);
   });
 
   test('days follow the time zone of the group', async () => {
@@ -260,13 +257,13 @@ describe('proof', () => {
     s.setTime('2026-03-02T15:30:00Z'); // already 3 March in Tokyo
     assert.equal((await admin.ok('GET', g)).today, '2026-03-03');
     assert.equal((await admin.send('POST', `${g}/days/2026-03-02/request`)).status, 409);
-    assert.equal((await admin.send('POST', `${g}/days/2026-03-03/request`)).status, 201);
+    assert.equal((await admin.send('POST', `${g}/days/2026-03-03/request`)).status, 200);
   });
 
   test('the report matches what was logged', async () => {
     const s = await start('2026-03-02T09:00:00Z');
     const { g, admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
+    assert.equal(await admin.upload(`${g}/days/2026-03-02`), 200);
     s.setTime('2026-03-04T09:00:00Z');
     await bo!.ok('POST', `${g}/days/2026-03-03/verify`, { userId: admin.id });
     const r = await bo!.ok('GET', `${g}/reports/${admin.id}?range=2026-03`);
@@ -276,83 +273,14 @@ describe('proof', () => {
   });
 });
 
-describe('media', () => {
-  test('videos are compressed and lose their location data', async (t) => {
-    const s = await start(undefined, { compressVideos: true });
-    if (!s.media.compresses) return t.skip('ffmpeg is not installed');
-    const { execFileSync } = await import('node:child_process');
-    const source = path.join(s.dataDir, 'phone.mov');
-    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=2560x1440:d=1', '-metadata', 'location=+52.5200+013.4050/', '-c:v', 'libx264', '-preset', 'ultrafast', source]);
-    const { readFileSync } = await import('node:fs');
-    const { g, admin } = await startGroup(s, '2026-03');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, readFileSync(source));
-    await s.media.idle();
-    const files = readdirSync(path.join(s.dataDir, 'videos'));
-    assert.equal(files.length, 1);
-    const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', path.join(s.dataDir, 'videos', files[0]!)]).toString());
-    assert.deepEqual([info.streams[0].codec_name, info.streams[0].width, info.streams[0].height], ['h264', 1280, 720]);
-    assert.ok(!JSON.stringify(info).includes('52.52'));
-    const { completions: [c] } = await admin.ok('GET', `${g}/months/2026-03`);
-    assert.equal((await admin.send('GET', `${g}/completions/${c.id}/video`)).headers.get('content-type'), 'video/mp4');
-  });
-
-  test('a video that cannot be converted is kept as it was', async (t) => {
-    const s = await start(undefined, { compressVideos: true });
-    if (!s.media.compresses) return t.skip('ffmpeg is not installed');
-    const { g, admin } = await startGroup(s, '2026-03');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video.subarray(0, 600));
-    await s.media.idle();
-    assert.equal(readdirSync(path.join(s.dataDir, 'videos')).length, 1);
-    assert.equal((s.db.prepare('SELECT video_ready AS r FROM completions').get() as { r: number }).r, 1);
-  });
-
-  test('a video that was converting when the server died is not converted again', async (t) => {
-    const s = await start();
-    const { g, admin } = await startGroup(s, '2026-03');
-    const { execFileSync } = await import('node:child_process');
-    const { readFileSync, writeFileSync } = await import('node:fs');
-    if (!new Media(s.dataDir, s.db, true).compresses) return t.skip('ffmpeg is not installed');
-    const source = path.join(s.dataDir, 'phone.mov');
-    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=1920x1080:d=1', '-metadata', 'location=+52.5200+013.4050/', '-c:v', 'libx264', '-preset', 'ultrafast', source]);
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, readFileSync(source));
-    s.db.exec('UPDATE completions SET video_ready = 0');
-    const [name] = readdirSync(path.join(s.dataDir, 'videos'));
-    writeFileSync(path.join(s.dataDir, 'tmp', `${name}.mp4`), 'half finished');
-
-    await new Media(s.dataDir, s.db, true).idle();
-    const [kept, ...others] = readdirSync(path.join(s.dataDir, 'videos'));
-    assert.equal(others.length, 0);
-    const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', path.join(s.dataDir, 'videos', kept!)]).toString());
-    assert.equal(info.streams[0].width, 1920); // copied, not converted
-    assert.ok(!JSON.stringify(info).includes('52.52'));
-    assert.deepEqual(readdirSync(path.join(s.dataDir, 'tmp')), []);
-    assert.equal((s.db.prepare('SELECT video_ready AS r FROM completions').get() as { r: number }).r, 1);
-  });
-
-  test('a conversion interrupted by a normal restart starts over', async (t) => {
-    const s = await start(undefined, { compressVideos: true });
-    if (!s.media.compresses) return t.skip('ffmpeg is not installed');
-    const { g, admin } = await startGroup(s, '2026-03');
-    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
-    s.media.stop();
-    await s.media.idle();
-    const row = () => s.db.prepare('SELECT video, video_ready AS ready FROM completions').get() as { video: string; ready: number };
-    assert.equal(row().ready, 0);
-    assert.deepEqual(readdirSync(path.join(s.dataDir, 'tmp')), []);
-    await new Media(s.dataDir, s.db, true).idle();
-    assert.equal(row().ready, 1);
-    assert.deepEqual(readdirSync(path.join(s.dataDir, 'videos')), [row().video]);
-  });
-
-  test('profile pictures are visible to your groups and nobody else', async () => {
-    const s = await start();
-    const { admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
-    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200)]);
-    assert.equal((await admin.send('PUT', '/me/avatar', Buffer.from('<svg onload=alert(1)>'))).status, 415);
-    const { avatar } = await admin.ok('PUT', '/me/avatar', jpeg);
-    assert.equal((await bo!.send('GET', `/avatars/${avatar}`)).status, 200);
-    assert.equal((await (await s.signIn('Eve')).send('GET', `/avatars/${avatar}`)).status, 404);
-    await admin.ok('DELETE', '/me/avatar');
-    assert.deepEqual(readdirSync(path.join(s.dataDir, 'avatars')), []);
-  });
+test('profile pictures are visible to your groups and nobody else', async () => {
+  const s = await start();
+  const { admin, members: [bo] } = await startGroup(s, '2026-03', 'Bo');
+  const image = `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200)]).toString('base64')}`;
+  for (const bad of ['data:image/svg+xml;base64,PHN2Zz4=', `${image}" onerror="alert(1)`, 'https://evil.example/x.jpg']) assert.equal((await admin.send('PUT', '/me/avatar', { image: bad })).status, 415);
+  const { avatar } = await admin.ok('PUT', '/me/avatar', { image });
+  assert.equal((await bo!.ok('GET', `/avatars/${avatar}`)).image, image);
+  assert.equal((await (await s.signIn('Eve')).send('GET', `/avatars/${avatar}`)).status, 404);
+  assert.equal((await admin.ok('DELETE', '/me/avatar')).avatar, null);
+  assert.equal((await bo!.send('GET', `/avatars/${avatar}`)).status, 404);
 });

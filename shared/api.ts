@@ -1,11 +1,16 @@
-// Shapes of the JSON the server returns, shared with the web app.
+// Limits, and the shapes of the JSON the server returns, shared with the web app.
 import type { ISODate, ISOMonth } from './dates.ts';
 import type { ChallengeDay, GoalType, Plan } from './plan.ts';
 
-export interface Config {
-  googleClientId: string | null;
-  devLogin: boolean;
-  maxUploadMb: number;
+export const MAX_VIDEO_MB = 50; // the most Supabase's free plan accepts for one file
+/** How long a video can be watched. After that it is deleted, and the day stays done. */
+export const VIDEO_DAYS = 14;
+
+/** Permission to send one video straight to storage. */
+export interface UploadTicket {
+  path: string;
+  /** Where to send it, relative to the storage server. */
+  url: string;
 }
 
 export interface Me {
@@ -55,7 +60,9 @@ export interface Completion {
   userId: string;
   date: ISODate;
   done: boolean;
+  /** Proved with a video. This stays true after the video itself has been deleted. */
   hasVideo: boolean;
+  canWatch: boolean;
   verifiedBy: string | null;
   note: string | null;
 }

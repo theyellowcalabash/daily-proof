@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildReport } from '../server/report.ts';
+import { buildReport } from '../api/report.ts';
 import { datesInMonth } from '../shared/dates.ts';
 
 /** One letter per day from 1 March: D done, V done by video, P pending, . nothing, - rest day. */

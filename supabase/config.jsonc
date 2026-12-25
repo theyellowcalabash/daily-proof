@@ -1,0 +1,10 @@
+{
+  "project_id": "daily-proof",
+  "functions": {
+    "api": {
+      // The function checks who is signed in itself, because the daily clean-up has no one to sign in as.
+      "verify_jwt": false,
+      "entrypoint": "./functions/api/index.js"
+    }
+  }
+}

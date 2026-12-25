@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { WEEKDAYS, dayOf, weekdayOf, type ISODate, type ISOMonth } from '../../shared/dates.ts';
 import type { Member } from '../../shared/api.ts';
+import { usePicture } from './api.ts';
 
 const PATHS = {
   check: 'M5 12.5l4.5 4.5L19 7',
@@ -37,13 +38,16 @@ export function Icon({ name }: { name: IconName }) {
   );
 }
 
+export const Brand = () => <><img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" width="28" height="28" /><span>Daily Proof</span></>;
+
 const initials = (name: string) => {
   const words = name.trim().split(/\s+/);
   return ((words[0]?.[0] ?? '') + (words.length > 1 ? words.at(-1)![0] : '')).toUpperCase();
 };
 
 export function Avatar({ person, size = 32 }: { person: { id: string; name: string; avatar: string | null }; size?: number }) {
-  if (person.avatar) return <img className="avatar" src={`/api/avatars/${person.avatar}`} alt="" width={size} height={size} />;
+  const picture = usePicture(person.avatar).data;
+  if (person.avatar && picture) return <img className="avatar" src={picture} alt="" width={size} height={size} />;
   const hue = [...person.id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
   return (
     <span className="avatar" style={{ width: size, height: size, fontSize: size * 0.4, ['--hue' as string]: hue }} aria-hidden="true">

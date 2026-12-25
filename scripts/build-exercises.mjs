@@ -85,6 +85,6 @@ for (const [name, group, goal, how] of EXTRA) {
 }
 if (ids.size !== all.length) throw new Error('Duplicate exercise ids');
 all.sort((a, b) => a.name.localeCompare(b.name));
-writeFileSync('server/data/exercises.json', JSON.stringify(all, null, 1) + '\n');
+writeFileSync('shared/exercises.json', JSON.stringify(all, null, 1) + '\n');
 const count = (k) => all.reduce((m, x) => ((m[x[k]] = (m[x[k]] ?? 0) + 1), m), {});
 console.log(all.length, 'exercises', count('group'), count('goal'));

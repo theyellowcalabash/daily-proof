@@ -1,7 +1,7 @@
 import { keepPreviousData, QueryClient, useQuery } from '@tanstack/react-query';
 import { useCallback, useState } from 'react';
-import type { Config, Group, Me, MonthView, Report, VoteView } from '../../shared/api.ts';
-import type { ExerciseSummary } from '../../shared/plan.ts';
+import type { Group, Me, MonthView, Report, VoteView } from '../../shared/api.ts';
+import { backend } from './backend.ts';
 import { toast } from './toast.tsx';
 
 export class ApiError extends Error {
@@ -13,15 +13,17 @@ export class ApiError extends Error {
 }
 
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-  const raw = body instanceof Blob;
   let res: Response;
   try {
-    res = await fetch(`/api${path}`, {
+    const token = await backend.token();
+    if (!token) throw new ApiError(401, 'Please sign in.');
+    res = await fetch(backend.api + path, {
       method,
-      headers: { 'x-daily-proof': '1', ...(body !== undefined && !raw ? { 'content-type': 'application/json' } : {}) },
-      body: raw ? body : body === undefined ? undefined : JSON.stringify(body),
+      headers: { ...backend.headers, authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
-  } catch {
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
     throw new ApiError(0, "Can't reach the server. Check your connection and try again.");
   }
   const data = await res.json().catch(() => null);
@@ -36,7 +38,6 @@ export const queries = new QueryClient({
 /** Refetches everything about a group. */
 export const refreshGroup = (groupId: string) => queries.invalidateQueries({ queryKey: ['g', groupId] });
 
-export const useConfig = () => useQuery({ queryKey: ['config'], queryFn: () => api<Config>('GET', '/config'), staleTime: Infinity });
 export const useMe = () => useQuery({ queryKey: ['me'], queryFn: () => api<Me>('GET', '/me') });
 export const useGroup = (id: string) => useQuery({ queryKey: ['g', id, 'group'], queryFn: () => api<Group>('GET', `/groups/${id}`) });
 export const useMonth = (id: string, month: string) =>
@@ -49,9 +50,12 @@ export const useReport = (id: string, userId: string | null, range: string) =>
     enabled: !!userId,
     placeholderData: keepPreviousData,
   });
-export const useExercises = () => useQuery({ queryKey: ['exercises'], queryFn: () => api<ExerciseSummary[]>('GET', '/exercises'), staleTime: Infinity });
-export const useExercise = (id: string | null) =>
-  useQuery({ queryKey: ['exercise', id], queryFn: () => api<ExerciseSummary & { how: string[] }>('GET', `/exercises/${id}`), enabled: !!id, staleTime: Infinity });
+// The exercise list is large, so it is only fetched once something needs it.
+export const useExercises = () => useQuery({ queryKey: ['exercises'], queryFn: async () => (await import('../../shared/exercises.ts')).exercises, staleTime: Infinity });
+export const useExercise = (id: string | null) => useExercises().data?.find((x) => x.id === id);
+/** Pictures are private to the group, so they are fetched like everything else rather than by their address. */
+export const usePicture = (id: string | null) =>
+  useQuery({ queryKey: ['picture', id], queryFn: async () => (await api<{ image: string }>('GET', `/avatars/${id}`)).image, enabled: !!id, staleTime: Infinity, gcTime: Infinity });
 
 /** Runs a change, shows any error as a message, and reports whether one is in progress. */
 export function useAction(): [run: (fn: () => Promise<unknown>) => Promise<boolean>, busy: boolean] {

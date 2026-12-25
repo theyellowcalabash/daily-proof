@@ -1,12 +1,13 @@
+import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useLocation } from 'wouter';
 import type { Me } from '../../shared/api.ts';
-import { api, queries, useAction, useConfig } from './api.ts';
+import { api, queries, useAction } from './api.ts';
+import { backend, isDemo, supabase } from './backend.ts';
 import { ProfileForm } from './Profile.tsx';
 import { ThemeToggle, useTheme } from './theme.tsx';
 import { toast } from './toast.tsx';
-import { Avatar, Loading } from './ui.tsx';
-import { useQuery } from '@tanstack/react-query';
+import { Avatar, Brand } from './ui.tsx';
 
 interface GoogleId {
   initialize(o: { client_id: string; nonce: string; callback: (r: { credential: string }) => void }): void;
@@ -30,28 +31,25 @@ function Front({ children }: { children: ReactNode }) {
   return (
     <div className="front">
       <div className="front-theme"><ThemeToggle /></div>
-      <main className="front-card">{children}</main>
+      <main className="front-card"><p className="brand"><Brand /></p>{children}</main>
     </div>
   );
 }
 
-const Brand = () => <p className="brand"><img src="/icon.svg" alt="" width="28" height="28" /><span>Daily Proof</span></p>;
-
-export function SignIn() {
-  const config = useConfig();
-  const [path] = useLocation();
+export function SignIn({ invited }: { invited: boolean }) {
+  const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
   return (
     <Front>
-      <Brand />
       <h1>One challenge a month. Proof every day.</h1>
-      <p className="muted">{path.startsWith('/join/') ? 'You have been invited to a group. Sign in to join it.' : 'Pick an exercise with your group, log each day and watch the calendar light up.'}</p>
-      {!config.data ? <Loading error={config.error} retry={() => config.refetch()} />
-        : config.data.devLogin ? <DemoSignIn />
-        : config.data.googleClientId ? <GoogleButton clientId={config.data.googleClientId} />
-        : <p className="notice">Google sign-in has not been set up yet. Add a GOOGLE_CLIENT_ID on the server, as described in the README.</p>}
+      <p className="muted">{invited ? 'You have been invited to a group. Sign in to join it.' : 'Pick an exercise with your group, log each day and watch the calendar light up.'}</p>
+      {isDemo ? <DemoSignIn />
+        : clientId ? <GoogleButton clientId={clientId} />
+        : <p className="notice">Google sign-in has not been set up yet. The README explains how.</p>}
     </Front>
   );
 }
+
+const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 
 function GoogleButton({ clientId }: { clientId: string }) {
   const theme = useTheme();
@@ -62,19 +60,20 @@ function GoogleButton({ clientId }: { clientId: string }) {
   useEffect(() => {
     let live = true;
     (async () => {
-      const [google, { nonce }] = await Promise.all([loadGoogle(), api<{ nonce: string }>('POST', '/auth/nonce')]);
+      const google = await loadGoogle();
+      // Google sees only a fingerprint of this secret, so a sign-in meant for another page can't be used here.
+      const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const fingerprint = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(nonce))));
       if (!live) return;
       google.initialize({
         client_id: clientId,
-        nonce,
+        nonce: fingerprint,
         callback: async ({ credential }) => {
-          try {
-            await api('POST', '/auth/google', { credential });
-            await queries.resetQueries();
-          } catch (e) {
-            toast((e as Error).message, 'error');
-            setAttempt((n) => n + 1); // each attempt needs a fresh nonce
-          }
+          const { error } = await supabase.auth.signInWithIdToken({ provider: 'google', token: credential, nonce });
+          if (!error) return void queries.resetQueries();
+          console.warn(error);
+          toast('Google sign-in did not work. Please try again.', 'error');
+          setAttempt((n) => n + 1); // each attempt needs a fresh nonce
         },
       });
       holder.current!.replaceChildren();
@@ -98,16 +97,15 @@ function GoogleButton({ clientId }: { clientId: string }) {
 }
 
 function DemoSignIn() {
-  const people = useQuery({ queryKey: ['demo'], queryFn: () => api<{ id: string; name: string; avatar: string | null }[]>('GET', '/auth/dev') });
-  const [run, busy] = useAction();
+  const people = useQuery({ queryKey: ['demo'], queryFn: async () => (await fetch('/demo/people')).json() as Promise<{ id: string; name: string }[]> });
   return (
     <div className="stack">
       <p className="notice">Demo mode, with invented people. Choose who to be.</p>
       <ul className="choice-list">
         {people.data?.map((p) => (
           <li key={p.id}>
-            <button disabled={busy} onClick={() => run(async () => { await api('POST', '/auth/dev', { userId: p.id }); await queries.resetQueries(); })}>
-              <Avatar person={p} /> {p.name}
+            <button onClick={() => { sessionStorage.setItem('demo-person', p.id); void queries.resetQueries(); }}>
+              <Avatar person={{ ...p, avatar: null }} /> {p.name}
             </button>
           </li>
         ))}
@@ -119,7 +117,6 @@ function DemoSignIn() {
 export function Welcome({ me }: { me: Me }) {
   return (
     <Front>
-      <Brand />
       <h1>How should people see you?</h1>
       <p className="muted">You can change this later.</p>
       <ProfileForm me={me} submitLabel="Continue" />
@@ -137,7 +134,8 @@ export function GroupForms({ onDone }: { onDone?: () => void }) {
   const join = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     // Accept a pasted invite link as well as a bare code.
-    const code = String(new FormData(e.currentTarget).get('code')).trim().split('/').at(-1);
+    const typed = String(new FormData(e.currentTarget).get('code')).trim();
+    const code = /join=(\w+)/.exec(typed)?.[1] ?? typed;
     void run(async () => { await openGroup((await api<{ id: string }>('POST', '/groups/join', { code })).id); onDone?.(); });
   };
   const create = (e: FormEvent<HTMLFormElement>) => {
@@ -164,7 +162,6 @@ export function GroupForms({ onDone }: { onDone?: () => void }) {
 export function StartGroup() {
   return (
     <Front>
-      <Brand />
       <h1>Join your group</h1>
       <GroupForms />
       <SignOutButton />
@@ -174,7 +171,7 @@ export function StartGroup() {
 
 export function SignOutButton() {
   const [run, busy] = useAction();
-  return <button className="link-button" disabled={busy} onClick={() => run(async () => { await api('POST', '/auth/logout'); await queries.resetQueries(); })}>Sign out</button>;
+  return <button className="link-button" disabled={busy} onClick={() => run(async () => { await backend.signOut(); await queries.resetQueries(); })}>Sign out</button>;
 }
 
 export function JoinPage({ code, me }: { code: string; me: Me }) {
@@ -182,7 +179,6 @@ export function JoinPage({ code, me }: { code: string; me: Me }) {
   const [run, busy] = useAction();
   return (
     <Front>
-      <Brand />
       <h1>You're invited, {me.name.split(' ')[0]}</h1>
       <p className="muted">Everyone in the group can see each other's calendars, reports and proof videos.</p>
       <button className="button primary" disabled={busy} onClick={() => run(async () => { await openGroup((await api<{ id: string }>('POST', '/groups/join', { code })).id); navigate('/', { replace: true }); })}>Join the group</button>

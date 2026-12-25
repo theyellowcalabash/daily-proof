@@ -1,10 +1,8 @@
-import { copyFile } from 'node:fs/promises';
-import { mkdirSync } from 'node:fs';
-import path from 'node:path';
 import { addDays, addMonths, dateInZone, dayOf, daysBetween, datesInMonth, minutesInZone, monthOf, weekdayOf, type ISODate, type ISOMonth } from '../shared/dates.ts';
 import { expandPlan, type Plan, type PlanDay } from '../shared/plan.ts';
-import { newId, newInviteCode, type DB } from './db.ts';
-import { exercises } from './exercises.ts';
+import { exercises } from '../shared/exercises.ts';
+import { VIDEO_DAYS } from '../shared/api.ts';
+import { newId, newInviteCode, type Db } from './http.ts';
 
 /** Small deterministic random generator, so the demo looks the same each time. */
 function random(seed: number) {
@@ -25,16 +23,17 @@ const PEOPLE = [
   { name: 'Sam Okafor', keen: 0.45, video: 0.4, hour: 20 },
 ];
 
-/** Fills an empty database with an invented group. Does nothing if anyone is already in it. */
-export async function seedDemo(db: DB, dataDir: string): Promise<void> {
-  if (db.prepare('SELECT 1 FROM users').get()) return;
+const exerciseNames = new Map(exercises.map((x) => [x.id, x.name]));
+
+/** Fills an empty database with an invented group. `saveVideo` stores the sample video under a path. */
+export async function seedDemo(db: Db, saveVideo: (path: string) => number): Promise<void> {
+  const insert = (table: string, row: Record<string, unknown>) =>
+    db.query(`INSERT INTO ${table} (${Object.keys(row).join(', ')}) VALUES (${Object.keys(row).map((_, i) => `$${i + 1}`).join(', ')})`, Object.values(row));
   const rand = random(7);
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = Date.now();
   const today = dateInZone(new Date(now), timezone);
   const current = monthOf(today);
-  const videos = path.join(dataDir, 'videos');
-  mkdirSync(videos, { recursive: true });
 
   /** A time of day on a date in the demo group's zone, never in the future. */
   const at = (date: ISODate, hour: number) => {
@@ -46,21 +45,22 @@ export async function seedDemo(db: DB, dataDir: string): Promise<void> {
 
   const group = newId();
   const start = addMonths(current, -2);
-  db.prepare('INSERT INTO groups VALUES (?, ?, ?, 2, ?, ?)').run(group, 'Morning Movers', timezone, newInviteCode(), at(`${start}-01`, 9));
+  await insert('groups', { id: group, name: 'Morning Movers', timezone, invite_code: newInviteCode(), created_at: at(`${start}-01`, 9) });
   const people = PEOPLE.map((p, i) => ({ ...p, id: newId(), joined: i === 5 ? addDays(`${addMonths(current, -1)}-01`, 9) : `${start}-01` }));
-  people.forEach((p, i) => {
-    db.prepare('INSERT INTO users (id, email, name, welcomed, created_at) VALUES (?, ?, ?, 1, ?)').run(p.id, `${p.name.split(' ')[0]!.normalize('NFD').replace(/[^a-z]/gi, '').toLowerCase()}@example.com`, p.name, now - 1000 + i);
-    db.prepare('INSERT INTO memberships (group_id, user_id, role, joined_on) VALUES (?, ?, ?, ?)').run(group, p.id, i === 0 ? 'admin' : 'member', p.joined);
-  });
+  for (const [i, p] of people.entries()) {
+    const email = `${p.name.split(' ')[0]!.normalize('NFD').replace(/[^a-z]/gi, '').toLowerCase()}@example.com`;
+    await insert('users', { id: p.id, email, name: p.name, welcomed: true, created_at: now - 1000 + i });
+    await insert('memberships', { group_id: group, user_id: p.id, role: i === 0 ? 'admin' : 'member', joined_on: p.joined });
+  }
 
-  const nominate = (month: ISOMonth, who: number, plan: Plan, title: string, voters: number[]) => {
+  const nominate = async (month: ISOMonth, who: number, plan: Plan, title: string, voters: number[]) => {
     const id = newId();
-    db.prepare('INSERT INTO nominations VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, group, month, people[who]!.id, title, JSON.stringify(plan), at(addDays(`${month}-01`, -8), 9 + who));
-    for (const v of voters) db.prepare('INSERT INTO votes VALUES (?, ?, ?, ?)').run(group, month, people[v]!.id, id);
+    await insert('nominations', { id, group_id: group, month, user_id: people[who]!.id, title, plan: JSON.stringify(plan), created_at: at(addDays(`${month}-01`, -8), 9 + who) });
+    for (const v of voters) await insert('votes', { group_id: group, month, user_id: people[v]!.id, nomination_id: id });
     return id;
   };
   const single = (id: string, plan: Omit<Extract<Plan, { format: 'same' }>, 'format' | 'exerciseId'>): Plan => ({ format: 'same', exerciseId: id, ...plan });
-  const name = (id: string) => exercises.get(id)!.name;
+  const name = (id: string) => exerciseNames.get(id)!;
 
   const week: (PlanDay | null)[] = [
     { exerciseId: 'push-ups', goal: { type: 'reps', target: 40 } },
@@ -79,11 +79,11 @@ export async function seedDemo(db: DB, dataDir: string): Promise<void> {
     [current, mixed(current), 'Full-body mix'],
   ];
   for (const [month, plan, title] of months) {
-    const nomination = nominate(month, 2, plan, title, [0, 1, 2, 4]);
+    const nomination = await nominate(month, 2, plan, title, [0, 1, 2, 4]);
     const challenge = newId();
-    db.prepare('INSERT INTO challenges VALUES (?, ?, ?, ?, ?, ?)').run(challenge, group, month, nomination, `${month}-01`, at(`${month}-01`, 0));
+    await insert('challenges', { id: challenge, group_id: group, month, nomination_id: nomination, starts_on: `${month}-01`, created_at: at(`${month}-01`, 0) });
     for (const day of expandPlan(plan, month)) {
-      db.prepare('INSERT INTO challenge_days VALUES (?, ?, ?, ?)').run(challenge, day.date, day.exerciseId, JSON.stringify(day.goal));
+      await insert('challenge_days', { challenge_id: challenge, date: day.date, exercise_id: day.exerciseId, goal: JSON.stringify(day.goal) });
       if (day.date > today) continue;
       for (const [i, p] of people.entries()) {
         const slump = i === 3 && dayOf(day.date) > 9 && dayOf(day.date) < 15;
@@ -97,21 +97,23 @@ export async function seedDemo(db: DB, dataDir: string): Promise<void> {
         const others = people.filter((o) => o.id !== p.id && o.joined <= day.date);
         const verifier = others[Math.floor(minutes * others.length)]!.id;
         const logged = at(day.date, p.hour + minutes);
+        const byVideo = useVideo && !waiting;
+        const deleteAfter = logged + VIDEO_DAYS * 86_400_000;
         let video: string | null = null;
-        if (useVideo && !waiting) {
-          video = newId();
-          await copyFile(new URL('./data/demo.mp4', import.meta.url), path.join(videos, video));
+        if (byVideo && deleteAfter > now) {
+          video = `${group}/${p.id}/${day.date}-${newId()}`;
+          await insert('videos', { path: video, bytes: saveVideo(video), delete_after: deleteAfter });
         }
-        db.prepare(
-          `INSERT INTO completions (id, group_id, user_id, date, logged_at, requested, done_at, video, video_type, video_ready, verified_by, celebrated)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'video/mp4', 1, ?, 1)`,
-        ).run(newId(), group, p.id, day.date, logged, video ? 0 : 1, waiting ? null : logged, video, video || waiting ? null : verifier);
+        await insert('completions', {
+          id: newId(), group_id: group, user_id: p.id, date: day.date, logged_at: logged, requested: !byVideo, done_at: waiting ? null : logged,
+          by_video: byVideo, video, verified_by: byVideo || waiting ? null : verifier, celebrated: true,
+        });
       }
     }
   }
 
   const next = addMonths(current, 1);
-  nominate(next, 1, single('pull-ups', { goal: { type: 'reps', target: 10 } }), name('pull-ups'), [1, 3]);
-  nominate(next, 4, { format: 'rising', exerciseId: 'bodyweight-squat', goal: { type: 'reps', target: 20 }, endTarget: 100 }, name('bodyweight-squat'), [2, 4, 5]);
-  nominate(next, 2, mixed(next), 'Full-body mix, round two', []);
+  await nominate(next, 1, single('pull-ups', { goal: { type: 'reps', target: 10 } }), name('pull-ups'), [1, 3]);
+  await nominate(next, 4, { format: 'rising', exerciseId: 'bodyweight-squat', goal: { type: 'reps', target: 20 }, endTarget: 100 }, name('bodyweight-squat'), [2, 4, 5]);
+  await nominate(next, 2, mixed(next), 'Full-body mix, round two', []);
 }

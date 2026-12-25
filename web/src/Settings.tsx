@@ -12,7 +12,7 @@ export function Settings() {
   const [adding, setAdding] = useState(false);
   const [run, busy] = useAction();
   const admin = group.role === 'admin';
-  const link = `${location.origin}/join/${group.inviteCode}`;
+  const link = `${location.origin}${import.meta.env.BASE_URL}?join=${group.inviteCode}`;
   const active = group.members.filter((m) => !m.leftOn);
   const change = (fn: () => Promise<unknown>) => run(async () => { await fn(); await refreshGroup(group.id); });
   const copy = async () => {
@@ -57,7 +57,7 @@ export function Settings() {
         <p className="muted">You can be in several groups, each with its own challenge.</p>
         <button className="button" onClick={() => setAdding(true)}>Join or start another group</button>
       </section>
-      {adding && <Dialog title="Another group" onClose={() => setAdding(false)}><GroupForms onDone={() => location.assign('/')} /></Dialog>}
+      {adding && <Dialog title="Another group" onClose={() => setAdding(false)}><GroupForms onDone={() => location.assign(import.meta.env.BASE_URL)} /></Dialog>}
     </div>
   );
 }

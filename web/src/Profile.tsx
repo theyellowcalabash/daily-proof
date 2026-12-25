@@ -4,7 +4,7 @@ import { api, queries, useAction } from './api.ts';
 import { Avatar, Icon } from './ui.tsx';
 
 /** Crops a picture to a centred square and shrinks it, which also drops any location data. */
-async function squareJpeg(file: File, size = 400): Promise<Blob> {
+async function squareJpeg(file: File, size = 400): Promise<string> {
   let image: ImageBitmap;
   try {
     image = await createImageBitmap(file);
@@ -19,7 +19,7 @@ async function squareJpeg(file: File, size = 400): Promise<Blob> {
   context.fillRect(0, 0, size, size);
   context.drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, size, size);
   image.close();
-  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('That picture could not be read.'))), 'image/jpeg', 0.88));
+  return canvas.toDataURL('image/jpeg', 0.88);
 }
 
 export function ProfileForm({ me, submitLabel, onSaved }: { me: Me; submitLabel: string; onSaved?: () => void }) {
@@ -44,7 +44,7 @@ export function ProfileForm({ me, submitLabel, onSaved }: { me: Me; submitLabel:
           onChange={(e) => {
             const chosen = e.target.files?.[0];
             e.target.value = '';
-            if (chosen) void picture(async () => api<Me>('PUT', '/me/avatar', await squareJpeg(chosen)));
+            if (chosen) void picture(async () => api<Me>('PUT', '/me/avatar', { image: await squareJpeg(chosen) }));
           }}
         />
       </div>

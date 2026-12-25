@@ -1,88 +1,61 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { createApp } from '../server/app.ts';
-import { googleVerifier } from '../server/auth.ts';
-import { openDb } from '../server/db.ts';
+import { readFileSync } from 'node:fs';
+import { createApi } from '../api/app.ts';
+import type { GroupEvent } from '../api/http.ts';
+import { localDb, localFiles } from '../api/local.ts';
 
-export const CLIENT_ID = 'test-client.apps.googleusercontent.com';
-export const video = readFileSync(new URL('../server/data/demo.mp4', import.meta.url));
+export const video = readFileSync(new URL('../api/demo.mp4', import.meta.url));
 
-const google = await generateKeyPair('RS256');
-const stranger = await generateKeyPair('RS256');
-const keys = createLocalJWKSet({ keys: [{ ...(await exportJWK(google.publicKey)), kid: 'k1', alg: 'RS256' }] });
+// One database for the whole file, emptied for each test, because starting one takes most of a second.
+const db = await localDb();
+const tables = (await db.query<{ t: string }>("SELECT tablename AS t FROM pg_tables WHERE schemaname = 'app'")).map((r) => r.t);
 
-export interface TokenOptions { nonce: string; sub?: string; email?: string; name?: string; audience?: string; issuer?: string; verified?: boolean; expires?: string; forged?: boolean }
-
-/** Signs a token the way Google would, using a test key. */
-export const signToken = (o: TokenOptions) =>
-  new SignJWT({ email: o.email ?? 'ada@example.com', email_verified: o.verified ?? true, name: o.name ?? 'Ada', nonce: o.nonce })
-    .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
-    .setSubject(o.sub ?? 'sub-ada')
-    .setIssuer(o.issuer ?? 'https://accounts.google.com')
-    .setAudience(o.audience ?? CLIENT_ID)
-    .setIssuedAt()
-    .setExpirationTime(o.expires ?? '1h')
-    .sign((o.forged ? stranger : google).privateKey);
-
-export async function startServer(at = '2026-03-02T12:00:00Z', extra: { maxUploadBytes?: number; compressVideos?: boolean } = {}) {
-  const dataDir = mkdtempSync(path.join(tmpdir(), 'daily-proof-'));
-  const db = openDb(path.join(dataDir, 'app.db'));
+/** The real rules on an in-memory Postgres. The token "Ada" signs you in as Ada. */
+export async function startServer(at = '2026-03-02T12:00:00Z') {
+  await db.query(`TRUNCATE ${tables.join(', ')}`);
+  const files = localFiles();
   const clock = { now: Date.parse(at) };
-  const { app, hub, media } = createApp({ db, dataDir, googleClientId: CLIENT_ID, verifyGoogle: googleVerifier(CLIENT_ID, keys), now: () => clock.now, compressVideos: false, ...extra });
-  const server = app.listen(0);
-  await new Promise((r) => server.once('listening', r));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const events: [string, GroupEvent][] = [];
+  const api = createApi({
+    db,
+    files,
+    now: () => clock.now,
+    identify: async (token) => (/^[A-Z]/.test(token) ? { id: `id-${token}`, email: `${token.toLowerCase()}@example.com`, name: token } : null),
+    notify: async (group, event) => void events.push([group, event]),
+  });
 
   class Client {
-    cookies = new Map<string, string>();
     id = '';
-    async send(method: string, url: string, body?: unknown, headers: Record<string, string> = {}) {
-      const raw = body instanceof Uint8Array;
-      const res = await fetch(base + url, {
-        method,
-        headers: { 'x-daily-proof': '1', cookie: [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; '), ...(body && !raw ? { 'content-type': 'application/json' } : {}), ...headers },
-        body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
-      });
-      for (const c of res.headers.getSetCookie()) {
-        const [pair] = c.split(';');
-        const [k, v] = pair!.split('=') as [string, string];
-        if (v) this.cookies.set(k, v);
-        else this.cookies.delete(k);
-      }
-      const isJson = res.headers.get('content-type')?.includes('json');
-      return { status: res.status, headers: res.headers, body: isJson ? await res.json() : Buffer.from(await res.arrayBuffer()) };
+    token: string;
+    constructor(token: string) { this.token = token; }
+    async send(method: string, url: string, body?: unknown) {
+      const res = await api.handle(new Request(`http://test/api${url}`, { method, headers: { authorization: `Bearer ${this.token}` }, body: body ? JSON.stringify(body) : undefined }));
+      return { status: res.status, headers: res.headers, body: (await res.json()) as any };
     }
     /** Like send, but fails the test if the server refuses. */
     async ok<T = any>(method: string, url: string, body?: unknown): Promise<T> {
       const r = await this.send(method, url, body);
-      if (r.status >= 400) throw new Error(`${method} ${url} → ${r.status} ${JSON.stringify(r.body)}`);
+      if (r.status >= 300) throw new Error(`${method} ${url} gave ${r.status}: ${JSON.stringify(r.body)}`);
       return r.body as T;
     }
-    async signIn(name: string) {
-      const { nonce } = await this.ok('POST', '/auth/nonce');
-      const sub = `sub-${name}`;
-      await this.ok('POST', '/auth/google', { credential: await signToken({ nonce, sub, name, email: `${name.toLowerCase()}@example.com` }) });
-      this.id = (await this.ok('GET', '/me')).id;
-      return this;
+    /** Both steps of proving a day with a video. Returns the status of whichever step ended it. */
+    async upload(day: string, file: Uint8Array = video): Promise<number> {
+      const ticket = await this.send('POST', `${day}/upload`, { size: file.length });
+      if (ticket.status !== 200) return ticket.status;
+      files.stored.set(ticket.body.path, file); // the browser sends the file straight to storage
+      return (await this.send('PUT', `${day}/video`, { path: ticket.body.path })).status;
     }
   }
 
   return {
-    db, clock, media, dataDir,
-    client: () => new Client(),
-    signIn: (name: string) => new Client().signIn(name),
-    setTime: (iso: string) => { clock.now = Date.parse(iso); },
-    async stop() {
-      hub.close();
-      await media.idle();
-      server.closeAllConnections();
-      await new Promise((r) => server.close(r));
-      db.close();
-      rmSync(dataDir, { recursive: true, force: true });
+    db, clock, events, api,
+    stored: files.stored,
+    client: (token: string) => new Client(token),
+    async signIn(name: string) {
+      const c = new Client(name);
+      c.id = (await c.ok('GET', '/me')).id;
+      return c;
     },
+    setTime: (iso: string) => { clock.now = Date.parse(iso); },
   };
 }
 

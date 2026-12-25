@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { addDays, addMonths, dateInZone, datesInMonth, daysBetween, isDate, minutesInZone, weekdayOf } from '../shared/dates.ts';
 import { describePlan, expandPlan, formatDuration, formatGoal, parseDuration, parsePlan, parseScheduleCsv, type Plan } from '../shared/plan.ts';
-import { exerciseList, exercises, hasExercise } from '../server/exercises.ts';
+import { exercises } from '../shared/exercises.ts';
+
+const ids = new Set(exercises.map((x) => x.id));
+const hasExercise = (id: string) => ids.has(id);
 
 test('dates handle month ends, leap years and time zones', () => {
   assert.equal(addDays('2026-12-31', 1), '2027-01-01');
@@ -61,19 +64,19 @@ test('durations read and print', () => {
 });
 
 test('a month schedule can be read from CSV', () => {
-  const { days, errors } = parseScheduleCsv('\uFEFFday,exercise,type,target,reps\r\n1,pushups,reps,50,\r\n2,Plank,,1:30,\r\n3,rest,,,\r\n4,"Goblet Squat",weight,16 kg,20\r\n', '2026-02', exerciseList);
+  const { days, errors } = parseScheduleCsv('\uFEFFday,exercise,type,target,reps\r\n1,pushups,reps,50,\r\n2,Plank,,1:30,\r\n3,rest,,,\r\n4,"Goblet Squat",weight,16 kg,20\r\n', '2026-02', exercises);
   assert.deepEqual(errors, []);
   assert.equal(days.length, 28);
   assert.deepEqual(days[0], { exerciseId: 'push-ups', goal: { type: 'reps', target: 50 } });
   assert.deepEqual(days[1], { exerciseId: 'plank', goal: { type: 'time', target: 90 } });
   assert.equal(days[2], null);
   assert.deepEqual(days[3], { exerciseId: 'goblet-squat', goal: { type: 'weight', target: 16, reps: 20 } });
-  const bad = parseScheduleCsv('1,Unknown move,reps,5\n30,Plank,time,60\n2,Plank,time,soon\n2,Plank,time,60', '2026-02', exerciseList);
+  const bad = parseScheduleCsv('1,Unknown move,reps,5\n30,Plank,time,60\n2,Plank,time,soon\n2,Plank,time,60', '2026-02', exercises);
   assert.equal(bad.errors.length, 4);
-  assert.equal(parseScheduleCsv('1;Plank;time;60', '2026-02', exerciseList).errors.length, 0);
+  assert.equal(parseScheduleCsv('1;Plank;time;60', '2026-02', exercises).errors.length, 0);
 });
 
 test('the exercise pool is large and complete', () => {
-  assert.ok(exerciseList.length > 900);
-  for (const x of exercises.values()) assert.ok(x.id && x.name && x.group && x.equipment && ['reps', 'time', 'weight'].includes(x.goal), x.id);
+  assert.ok(exercises.length > 900);
+  for (const x of exercises) assert.ok(x.id && x.name && x.group && x.equipment && ['reps', 'time', 'weight'].includes(x.goal), x.id);
 });

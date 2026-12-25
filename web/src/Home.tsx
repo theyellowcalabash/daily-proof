@@ -128,7 +128,7 @@ export function Home() {
 function TodayBar({ view, onOpen }: { view: MonthView; onOpen: () => void }) {
   const { me, group } = useApp();
   const day = view.challenge?.days.find((d) => d.date === group.today);
-  const exercise = useExercise(day?.exerciseId ?? null).data;
+  const exercise = useExercise(day?.exerciseId ?? null);
   if (!day || !exercise || view.completions.some((c) => c.userId === me.id && c.date === group.today)) return null;
   return (
     <div className="today-bar">

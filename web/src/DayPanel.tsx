@@ -1,11 +1,13 @@
 import { useRef, useState } from 'react';
 import { addDays, daysBetween, type ISODate } from '../../shared/dates.ts';
 import { formatGoal } from '../../shared/plan.ts';
-import type { Completion, Member, MonthView } from '../../shared/api.ts';
+import { useQuery } from '@tanstack/react-query';
+import { VIDEO_DAYS, type Completion, type Member, type MonthView } from '../../shared/api.ts';
 import { api, refreshGroup, useAction, useExercise } from './api.ts';
 import { useApp } from './App.tsx';
+import { backend } from './backend.ts';
 import { personDay } from './Home.tsx';
-import { Avatar, firstName, Icon, longDate, percent, shortDate, wasMember } from './ui.tsx';
+import { Avatar, firstName, Icon, Loading, longDate, percent, shortDate, wasMember } from './ui.tsx';
 import { useUpload } from './upload.tsx';
 
 export function DayPanel({ date, view, person }: { date: ISODate; view: MonthView; person: Member | null }) {
@@ -34,12 +36,12 @@ export function DayPanel({ date, view, person }: { date: ISODate; view: MonthVie
   return (
     <div className="panel">
       {heading}
-      <h2 className="exercise">{exercise.data?.name ?? '\u00a0'}</h2>
+      <h2 className="exercise">{exercise?.name ?? '\u00a0'}</h2>
       <p className="target">{formatGoal(day.goal)}</p>
-      {!!exercise.data?.how.length && (
+      {!!exercise?.how.length && (
         <details className="how">
           <summary>How to do it</summary>
-          <ol>{exercise.data.how.map((step, i) => <li key={i}>{step}</li>)}</ol>
+          <ol>{exercise.how.map((step, i) => <li key={i}>{step}</li>)}</ol>
         </details>
       )}
       {meHere && (!person || person.id === me.id) && <MyProof date={date} completion={completionOf(me.id)} />}
@@ -67,8 +69,9 @@ function MyProof({ date, completion }: { date: ISODate; completion: Completion |
     const value = Math.round(upload.progress * 100);
     return (
       <div className="proof">
-        <div className="progress-row"><span>{value < 100 ? 'Uploading your video' : 'Finishing up'}</span><span className="count">{value}%</span></div>
+        <div className="progress-row"><span>{upload.preparing ? 'Preparing your video' : value < 100 ? 'Uploading your video' : 'Finishing up'}</span><span className="count">{value}%</span></div>
         <progress value={value} max="100" aria-label="Upload progress" />
+        <p className="muted small">Keep this page open until it is done.</p>
         <button className="link-button" onClick={cancel}>Cancel upload</button>
       </div>
     );
@@ -102,6 +105,7 @@ function MyProof({ date, completion }: { date: ISODate; completion: Completion |
           <div className="row"><button className="button primary" disabled={busy}>Send request</button><button type="button" className="link-button" onClick={() => setAsking(false)}>Cancel</button></div>
         </form>
       )}
+      {open && <p className="muted small">Videos are deleted after {VIDEO_DAYS} days. The day stays done.</p>}
       {status === 'open' && date < group.today && <p className="muted small">You can still log this until {shortDate(addDays(date, group.lateDays))}.</p>}
     </div>
   );
@@ -116,7 +120,7 @@ function PersonStatus({ member, date, completion }: { member: Member; date: ISOD
   const verifier = completion?.verifiedBy && group.members.find((m) => m.id === completion.verifiedBy);
   const change = (fn: () => Promise<unknown>) => run(async () => { await fn(); await refreshGroup(group.id); });
   const words =
-    status === 'done' ? (completion!.hasVideo ? 'Video proof' : verifier ? `Verified by ${verifier.id === me.id ? 'you' : firstName(verifier.name)}` : 'Verified')
+    status === 'done' ? (completion!.hasVideo ? (completion!.canWatch ? 'Video proof' : 'Video proof, since deleted') : verifier ? `Verified by ${verifier.id === me.id ? 'you' : firstName(verifier.name)}` : 'Verified')
     : { pending: 'Asked for someone to verify', open: 'Not done yet', missed: 'Missed', future: '' }[status];
 
   return (
@@ -127,7 +131,7 @@ function PersonStatus({ member, date, completion }: { member: Member; date: ISOD
           <p>{member.name}{mine && <span className="muted"> (you)</span>}</p>
           <p className="muted small">{status === 'done' && <Icon name="check" />}{words}</p>
         </div>
-        {status === 'done' && completion!.hasVideo && <button className="button" aria-expanded={playing} onClick={() => setPlaying(!playing)}><Icon name={playing ? 'x' : 'play'} />{playing ? 'Close' : 'Watch'}</button>}
+        {status === 'done' && completion!.canWatch && <button className="button" aria-expanded={playing} onClick={() => setPlaying(!playing)}><Icon name={playing ? 'x' : 'play'} />{playing ? 'Close' : 'Watch'}</button>}
         {!mine && (status === 'pending' || status === 'open') && (
           <button className={status === 'pending' ? 'button' : 'link-button'} disabled={busy} title={`Confirm that you saw ${firstName(member.name)} do it`}
             onClick={() => change(() => api('POST', `/groups/${group.id}/days/${date}/verify`, { userId: member.id }))}>Verify</button>
@@ -141,7 +145,16 @@ function PersonStatus({ member, date, completion }: { member: Member; date: ISOD
         )}
       </div>
       {completion?.note && <p className="note">“{completion.note}”</p>}
-      {playing && <video controls autoPlay playsInline src={`/api/groups/${group.id}/completions/${completion!.id}/video`} />}
+      {playing && completion?.canWatch && <Player groupId={group.id} completionId={completion.id} />}
     </li>
   );
+}
+
+function Player({ groupId, completionId }: { groupId: string; completionId: string }) {
+  // Links to videos work for an hour. A fresh one is fetched each time, and never while the video is playing.
+  const link = useQuery({ queryKey: ['video', completionId], queryFn: () => api<{ url: string }>('GET', `/groups/${groupId}/completions/${completionId}/video`), staleTime: Infinity, gcTime: 0 });
+  const [failed, setFailed] = useState(false);
+  if (!link.data) return <Loading error={link.error} retry={() => link.refetch()} />;
+  if (failed) return <p className="notice">This browser can't play that video. Try another browser or device.</p>;
+  return <video controls autoPlay playsInline src={backend.files + link.data.url} onError={() => setFailed(true)} />;
 }
