@@ -1,0 +1,43 @@
+{
+  "name": "daily-proof",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "build": "tsc && vite build",
+    "start": "node server/index.ts",
+    "demo": "npm run build && node server/index.ts --demo",
+    "check": "tsc",
+    "dev:server": "node --watch server/index.ts --demo",
+    "dev:web": "vite"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "@fontsource/barlow": "^6.0.0",
+    "@fontsource/barlow-condensed": "^6.0.0",
+    "@tanstack/react-query": "^5.108.9",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/canvas-confetti": "^1.9.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "canvas-confetti": "^1.9.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "wouter": "^3.13.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "private": true
+}
