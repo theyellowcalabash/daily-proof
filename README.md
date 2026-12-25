@@ -38,11 +38,13 @@ The app is one container that needs **HTTPS** and **a persistent disk mounted at
 
 | Host | What to do |
 | --- | --- |
-| Render | New Web Service from your repository, Docker runtime, a paid instance type, add a Disk mounted at `/data`, set `GOOGLE_CLIENT_ID`. |
+| Render | In the [Render Dashboard](https://dashboard.render.com), choose **New**, **Blueprint**, connect this repository, and paste your Google client ID when asked. `render.yaml` does the rest. Then add the site's address to the Google client's **Authorized JavaScript origins**. |
 | Fly.io | `fly launch --no-deploy`, `fly volumes create data`, mount it at `/data` in `fly.toml`, `fly secrets set GOOGLE_CLIENT_ID=...`, `fly deploy`. Keep to one machine. |
 | Your own server | Put `GOOGLE_CLIENT_ID` in `.env`, run `docker compose up -d`, and place an HTTPS proxy such as Caddy in front of port 3000. |
 
 Run a single copy of the app, because the database is a file on its disk. To back up, copy `/data` while the app is stopped.
+
+It fits in 512 MB of memory. Videos are converted one at a time in the background, so on a small server a long 4K clip can take a while. The original can be watched until then.
 
 Some proxies limit upload size. Cloudflare's free plan stops at 100 MB, for example.
 

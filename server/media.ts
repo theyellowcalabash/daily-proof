@@ -1,6 +1,7 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
+import { constants, setPriority } from 'node:os';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -36,13 +37,20 @@ export class Media {
   #ffmpeg: boolean;
   #queue: string[] = [];
   #running: Promise<void> | null = null;
+  #child: ChildProcess | null = null;
+  #stopped = false;
+  /** Videos that were being converted when the server died, so converting them again could kill it again. */
+  #risky = new Set<string>();
 
   constructor(dataDir: string, db: DB, compress: boolean) {
     this.videos = path.join(dataDir, 'videos');
     this.avatars = path.join(dataDir, 'avatars');
     this.#tmp = path.join(dataDir, 'tmp');
     for (const dir of [this.videos, this.avatars, this.#tmp]) mkdirSync(dir, { recursive: true });
-    for (const file of readdirSync(this.#tmp)) rmSync(path.join(this.#tmp, file), { force: true });
+    for (const file of readdirSync(this.#tmp)) {
+      if (file.endsWith('.mp4')) this.#risky.add(file.slice(0, -4));
+      rmSync(path.join(this.#tmp, file), { force: true });
+    }
     this.#db = db;
     this.#ffmpeg = compress && spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
     // Pick up anything that was waiting when the server last stopped.
@@ -106,17 +114,49 @@ export class Media {
     while (this.#running) await this.#running;
   }
 
+  /** Ends a conversion cleanly when the server is told to stop. It starts over next time. */
+  stop(): void {
+    this.#stopped = true;
+    this.#queue = [];
+    this.#child?.kill('SIGKILL');
+    for (const file of readdirSync(this.#tmp)) if (file.endsWith('.mp4')) rmSync(path.join(this.#tmp, file), { force: true });
+  }
+
+  #ffmpegRun(args: string[]): Promise<Error | null> {
+    return new Promise((resolve) => {
+      this.#child = execFile('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', ...args], { timeout: 60 * 60_000 }, (e) => {
+        this.#child = null;
+        resolve(e);
+      });
+      try {
+        // Keep the site quick while a video converts.
+        if (this.#child.pid) setPriority(this.#child.pid, constants.priority.PRIORITY_LOW);
+      } catch {
+        // It already finished, or the system doesn't allow it.
+      }
+    });
+  }
+
   async #work(): Promise<void> {
-    for (let file; (file = this.#queue.shift()); ) {
+    for (let file; !this.#stopped && (file = this.#queue.shift()); ) {
       const input = path.join(this.videos, file);
       const output = path.join(this.#tmp, `${file}.mp4`);
-      const args = ['-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', '-i', input, '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '-1',
+      const from = ['-i', input, '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '-1'];
+      const to = ['-movflags', '+faststart', output];
+      // One thread each, because every extra thread holds more frames and small servers run out of memory.
+      const convert = ['-filter_threads', '1', '-threads', '1', ...from,
         '-vf', "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30",
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '27', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output];
-      const error = await new Promise<Error | null>((resolve) => execFile('ffmpeg', args, { timeout: 15 * 60_000 }, (e) => resolve(e)));
+        '-c:v', 'libx264', '-threads', '1', '-preset', 'veryfast', '-crf', '27', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', ...to];
+      let error = this.#risky.delete(file) ? new Error('The server stopped during the last attempt.') : await this.#ffmpegRun(convert);
+      if (this.#stopped) return;
+      if (error) {
+        console.warn(`Could not compress video ${file}: ${error.message.split('\n').at(1) ?? error.message}`);
+        // Removing the location data alone takes very little work.
+        error = await this.#ffmpegRun([...from, '-c', 'copy', ...to]);
+        if (this.#stopped) return;
+      }
       if (error) {
         // Keep the original so the proof is never lost.
-        console.warn(`Could not compress video ${file}: ${error.message.split('\n').at(1) ?? error.message}`);
         await rm(output, { force: true });
         this.#db.prepare('UPDATE completions SET video_ready = 1 WHERE video = ?').run(file);
         continue;

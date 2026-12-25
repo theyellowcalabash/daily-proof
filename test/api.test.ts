@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import { Media } from '../server/media.ts';
 import { pushUps, signToken, startGroup, startServer, video, type TokenOptions } from './helpers.ts';
 
 const servers: Awaited<ReturnType<typeof startServer>>[] = [];
@@ -303,6 +304,44 @@ describe('media', () => {
     await s.media.idle();
     assert.equal(readdirSync(path.join(s.dataDir, 'videos')).length, 1);
     assert.equal((s.db.prepare('SELECT video_ready AS r FROM completions').get() as { r: number }).r, 1);
+  });
+
+  test('a video that was converting when the server died is not converted again', async (t) => {
+    const s = await start();
+    const { g, admin } = await startGroup(s, '2026-03');
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    if (!new Media(s.dataDir, s.db, true).compresses) return t.skip('ffmpeg is not installed');
+    const source = path.join(s.dataDir, 'phone.mov');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=1920x1080:d=1', '-metadata', 'location=+52.5200+013.4050/', '-c:v', 'libx264', '-preset', 'ultrafast', source]);
+    await admin.ok('PUT', `${g}/days/2026-03-02/video`, readFileSync(source));
+    s.db.exec('UPDATE completions SET video_ready = 0');
+    const [name] = readdirSync(path.join(s.dataDir, 'videos'));
+    writeFileSync(path.join(s.dataDir, 'tmp', `${name}.mp4`), 'half finished');
+
+    await new Media(s.dataDir, s.db, true).idle();
+    const [kept, ...others] = readdirSync(path.join(s.dataDir, 'videos'));
+    assert.equal(others.length, 0);
+    const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', path.join(s.dataDir, 'videos', kept!)]).toString());
+    assert.equal(info.streams[0].width, 1920); // copied, not converted
+    assert.ok(!JSON.stringify(info).includes('52.52'));
+    assert.deepEqual(readdirSync(path.join(s.dataDir, 'tmp')), []);
+    assert.equal((s.db.prepare('SELECT video_ready AS r FROM completions').get() as { r: number }).r, 1);
+  });
+
+  test('a conversion interrupted by a normal restart starts over', async (t) => {
+    const s = await start(undefined, { compressVideos: true });
+    if (!s.media.compresses) return t.skip('ffmpeg is not installed');
+    const { g, admin } = await startGroup(s, '2026-03');
+    await admin.ok('PUT', `${g}/days/2026-03-02/video`, video);
+    s.media.stop();
+    await s.media.idle();
+    const row = () => s.db.prepare('SELECT video, video_ready AS ready FROM completions').get() as { video: string; ready: number };
+    assert.equal(row().ready, 0);
+    assert.deepEqual(readdirSync(path.join(s.dataDir, 'tmp')), []);
+    await new Media(s.dataDir, s.db, true).idle();
+    assert.equal(row().ready, 1);
+    assert.deepEqual(readdirSync(path.join(s.dataDir, 'videos')), [row().video]);
   });
 
   test('profile pictures are visible to your groups and nobody else', async () => {

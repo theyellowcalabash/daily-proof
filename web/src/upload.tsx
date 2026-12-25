@@ -58,7 +58,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         void succeed(date);
         return;
       }
-      let message = 'The upload did not work. Please try again.';
+      let message = xhr.status === 413 ? 'That video is too large for this site. Try a shorter clip.' : 'The upload did not work. Please try again.';
       try { message = JSON.parse(xhr.responseText).error ?? message; } catch { /* not JSON */ }
       finish(message);
     };

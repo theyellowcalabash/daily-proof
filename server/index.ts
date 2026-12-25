@@ -60,6 +60,7 @@ server.requestTimeout = 60 * 60_000;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     hub.close();
+    media.stop();
     server.close(() => {
       db.close();
       process.exit(0);

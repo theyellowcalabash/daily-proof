@@ -99,8 +99,8 @@ export function createApp(options: AppOptions) {
   });
   api.use(express.json({ limit: '200kb' }));
 
-  const limiter = (limit: number) =>
-    rateLimit({ windowMs: 15 * 60_000, limit, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Too many attempts. Please wait a few minutes and try again.' } });
+  const limiter = (limit: number, keyGenerator?: (req: Request, res: Response) => string) =>
+    rateLimit({ ...(keyGenerator && { keyGenerator }), windowMs: 15 * 60_000, limit, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Too many attempts. Please wait a few minutes and try again.' } });
 
   // ───────────────────────────── Signing in ─────────────────────────────
 
@@ -109,7 +109,8 @@ export function createApp(options: AppOptions) {
     res.json(config);
   });
 
-  const signInLimit = limiter(40);
+  // Generous, because behind some hosts many people appear to share one address. Google does the real checking.
+  const signInLimit = limiter(300);
   api.post('/auth/nonce', signInLimit, (_req, res) => {
     res.json({ nonce: sessions.issueNonce(res) });
   });
@@ -241,7 +242,8 @@ export function createApp(options: AppOptions) {
       .prepare('INSERT INTO memberships (group_id, user_id, role, joined_on) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET left_on = NULL WHERE left_on IS NOT NULL')
       .run(group.id, userId, role, todayIn(group.timezone));
 
-  api.post('/groups', limiter(20), (req, res) => {
+  const perPerson = (_req: Request, res: Response): string => res.locals.user.id;
+  api.post('/groups', limiter(20, perPerson), (req, res) => {
     const group: GroupRow = { id: newId(), name: text(req.body?.name, 'The group name', 60), timezone: readTimezone(req.body?.timezone), late_days: 2, invite_code: newInviteCode() };
     db.transaction(() => {
       db.prepare('INSERT INTO groups (id, name, timezone, late_days, invite_code, created_at) VALUES (@id, @name, @timezone, @late_days, @invite_code, @now)').run({ ...group, now: now() });
@@ -250,7 +252,7 @@ export function createApp(options: AppOptions) {
     res.status(201).json({ id: group.id });
   });
 
-  api.post('/groups/join', limiter(30), (req, res) => {
+  api.post('/groups/join', limiter(30, perPerson), (req, res) => {
     const code = typeof req.body?.code === 'string' ? req.body.code.toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
     const group = db.prepare('SELECT * FROM groups WHERE invite_code = ?').get(code) as GroupRow | undefined;
     if (!group) throw new HttpError(404, 'That invite code does not match a group. Check it with the person who sent it.');
