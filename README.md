@@ -49,7 +49,7 @@ SUPABASE_ACCESS_TOKEN=your-token npm run deploy
 
 Pushing to `main` updates the site only. After changing anything in `api/` or `shared/`, run `npm run deploy` as well.
 
-An earlier version that runs on a server of your own, without Supabase, is kept under the tag [`self-hosted`](https://github.com/theyellowcalabash/daily-proof/tree/self-hosted).
+An earlier version that runs on a server of your own, without Supabase, is in the history at [`791d032`](https://github.com/theyellowcalabash/daily-proof/tree/791d03204fa608767159ae36c33ebe9b0a7708e6).
 
 ## How it works
 
